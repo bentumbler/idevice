@@ -147,3 +147,23 @@ pub unsafe extern "C" fn syslog_relay_next(
         Err(e) => ffi_err!(e),
     }
 }
+
+/// Shuts down the connection socket for the client, unblocking any active read.
+///
+/// # Safety
+/// `client` must be a valid pointer to a handle allocated by this library
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn syslog_relay_client_shutdown(
+    client: *mut SyslogRelayClientHandle,
+) -> *mut IdeviceFfiError {
+    if client.is_null() {
+        return ffi_err!(IdeviceError::FfiInvalidArg);
+    }
+
+    let client_ref = unsafe { &*client };
+    if let Err(e) = client_ref.0.idevice.shutdown() {
+        return ffi_err!(IdeviceError::Socket(e));
+    }
+
+    null_mut()
+}

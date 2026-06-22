@@ -69,10 +69,89 @@ use crate::services::lockdown::LockdownClient;
 /// thread safety and debugging requirements.
 ///
 /// Tokio's TcpStream and UnixStream implement this trait.
+#[cfg(unix)]
+pub trait ReadWrite: AsyncRead + AsyncWrite + Unpin + Send + Sync + std::fmt::Debug {
+    fn fd(&self) -> Option<std::os::fd::RawFd>;
+}
+#[cfg(not(unix))]
 pub trait ReadWrite: AsyncRead + AsyncWrite + Unpin + Send + Sync + std::fmt::Debug {}
 
-// Blanket implementation for any compatible type
-impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync + std::fmt::Debug> ReadWrite for T {}
+// 1. TcpStream
+impl ReadWrite for tokio::net::TcpStream {
+    #[cfg(unix)]
+    fn fd(&self) -> Option<std::os::fd::RawFd> {
+        use std::os::fd::AsRawFd;
+        Some(self.as_raw_fd())
+    }
+}
+
+// 2. UnixStream
+#[cfg(unix)]
+impl ReadWrite for tokio::net::UnixStream {
+    fn fd(&self) -> Option<std::os::fd::RawFd> {
+        use std::os::fd::AsRawFd;
+        Some(self.as_raw_fd())
+    }
+}
+
+// 3. Box<dyn ReadWrite>
+impl ReadWrite for Box<dyn ReadWrite> {
+    #[cfg(unix)]
+    fn fd(&self) -> Option<std::os::fd::RawFd> {
+        (**self).fd()
+    }
+}
+
+// 3b. &mut dyn ReadWrite
+impl ReadWrite for &mut dyn ReadWrite {
+    #[cfg(unix)]
+    fn fd(&self) -> Option<std::os::fd::RawFd> {
+        (**self).fd()
+    }
+}
+
+// 4. Cursor
+impl ReadWrite for std::io::Cursor<Vec<u8>> {
+    #[cfg(unix)]
+    fn fd(&self) -> Option<std::os::fd::RawFd> {
+        None
+    }
+}
+
+// 5. TlsStream (Rustls)
+#[cfg(feature = "rustls")]
+impl ReadWrite for tokio_rustls::client::TlsStream<Box<dyn ReadWrite>> {
+    #[cfg(unix)]
+    fn fd(&self) -> Option<std::os::fd::RawFd> {
+        self.get_ref().0.fd()
+    }
+}
+
+// 6. SslStream (OpenSSL)
+#[cfg(all(feature = "openssl", not(feature = "rustls")))]
+impl ReadWrite for tokio_openssl::SslStream<Box<dyn ReadWrite>> {
+    #[cfg(unix)]
+    fn fd(&self) -> Option<std::os::fd::RawFd> {
+        self.get_ref().fd()
+    }
+}
+
+// 7. StreamHandle (jktcp)
+impl ReadWrite for jktcp::handle::StreamHandle {
+    #[cfg(unix)]
+    fn fd(&self) -> Option<std::os::fd::RawFd> {
+        None
+    }
+}
+
+// 8. TlsPskStream
+#[cfg(feature = "remote_pairing")]
+impl<S: ReadWrite> ReadWrite for crate::remote_pairing::tls_psk::TlsPskStream<S> {
+    #[cfg(unix)]
+    fn fd(&self) -> Option<std::os::fd::RawFd> {
+        None
+    }
+}
 
 /// Interface for services that can be connected to on an iOS device
 ///
@@ -177,6 +256,29 @@ impl Idevice {
 
     pub fn get_socket(self) -> Option<Box<dyn ReadWrite>> {
         self.socket
+    }
+
+    /// Shuts down the underlying socket connection immediately.
+    pub fn shutdown(&self) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            if let Some(ref socket) = self.socket {
+                if let Some(fd) = socket.fd() {
+                    if fd >= 0 {
+                        unsafe {
+                            if libc::shutdown(fd, libc::SHUT_RDWR) < 0 {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            // TODO: Implement socket shutdown for Windows targets (e.g. using winsockclosesocket/shutdown)
+        }
+        Ok(())
     }
 
     /// Sets cached UDID
