@@ -39,7 +39,14 @@ async fn finish_tunnel(
     use idevice::remote_pairing::connect_tls_psk_tunnel_native;
 
     let tunnel_port = rpc.create_tcp_listener().await?;
-    let tunnel_addr = std::net::SocketAddr::new(connect_addr.ip(), tunnel_port);
+    // Preserve the original socket address (including IPv6 scope_id /
+    // flowinfo) when switching to the tunnel port. Going via
+    // `SocketAddr::new(connect_addr.ip(), ..)` would drop scope_id, which
+    // turns any IPv6 link-local target (fe80::/10) into an unreachable
+    // address — connect(2) then returns EHOSTUNREACH and surfaces here
+    // as "TLS tunnel: No route to host (os error 65)".
+    let mut tunnel_addr = connect_addr;
+    tunnel_addr.set_port(tunnel_port);
     let tunnel_stream = tokio::net::TcpStream::connect(tunnel_addr)
         .await
         .map_err(|e| IdeviceError::InternalError(format!("TLS tunnel: {e}")))?;
