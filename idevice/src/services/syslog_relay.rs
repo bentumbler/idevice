@@ -44,7 +44,7 @@ impl SyslogRelayClient {
     pub async fn next(&mut self) -> Result<String, IdeviceError> {
         let res = self
             .idevice
-            .read_until_delim(&mut self.buffer, b"\n\x00")
+            .read_until_delim(&mut self.buffer, b"\n")
             .await?;
         match res {
             Some(res) => Ok(String::from_utf8_lossy(&res).to_string()),

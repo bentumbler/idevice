@@ -10,7 +10,7 @@ use crate::{
     rsd::RsdHandshakeHandle, run_sync_local,
 };
 
-pub struct SyslogRelayClientHandle(pub SyslogRelayClient);
+pub struct SyslogRelayClientHandle(pub SyslogRelayClient, pub tokio::runtime::Runtime);
 
 /// Automatically creates and connects to syslog relay, returning a client handle
 ///
@@ -38,7 +38,11 @@ pub unsafe extern "C" fn syslog_relay_connect_tcp(
 
     match res {
         Ok(c) => {
-            let boxed = Box::new(SyslogRelayClientHandle(c));
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("Failed to create syslog runtime");
+            let boxed = Box::new(SyslogRelayClientHandle(c, rt));
 
             unsafe { *client = Box::into_raw(boxed) };
 
@@ -82,7 +86,11 @@ pub unsafe extern "C" fn syslog_relay_connect_rsd(
 
     match res {
         Ok(r) => {
-            let boxed = Box::new(SyslogRelayClientHandle(r));
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("Failed to create syslog runtime");
+            let boxed = Box::new(SyslogRelayClientHandle(r, rt));
             unsafe { *client = Box::into_raw(boxed) };
             null_mut()
         }
@@ -124,14 +132,15 @@ pub unsafe extern "C" fn syslog_relay_next(
         return ffi_err!(IdeviceError::FfiInvalidArg);
     }
 
-    let res = run_sync_local(async { unsafe { &mut *client }.0.next().await });
+    let client_ref = unsafe { &mut *client };
+    let res = client_ref.1.block_on(async { client_ref.0.next().await });
 
     match res {
         Ok(log) => {
             use std::ffi::CString;
 
-            // null bytes are a curse in C, so just use spaces
-            let safe_log = log.replace('\0', " ");
+            // null bytes are a curse in C, so just remove them
+            let safe_log = log.replace('\0', "");
 
             match CString::new(safe_log) {
                 Ok(c_string) => {

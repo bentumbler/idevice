@@ -337,7 +337,12 @@ fn parse_handshake_messages(data: &[u8]) -> Vec<(u8, Vec<u8>)> {
 }
 
 /// Perform TLS 1.2 PSK handshake and return an encrypted stream.
-pub async fn tls_psk_handshake<S: AsyncRead + AsyncWrite + Unpin + Send>(
+///
+/// Requires `S: crate::ReadWrite` (not just AsyncRead+AsyncWrite) so that we
+/// can cache the inner stream's raw fd for use by `TlsPskStream::Drop` to
+/// emit a synchronous close_notify alert when the stream is dropped without
+/// an explicit `AsyncWriteExt::shutdown().await`.
+pub async fn tls_psk_handshake<S: crate::ReadWrite>(
     mut stream: S,
     psk: &[u8],
 ) -> Result<TlsPskStream<S>, IdeviceError> {
@@ -502,6 +507,11 @@ pub async fn tls_psk_handshake<S: AsyncRead + AsyncWrite + Unpin + Send>(
 
     debug!("TLS-PSK handshake complete");
 
+    // Capture the inner stream's raw fd before moving it into the struct.
+    // `Drop` uses this to send a synchronous close_notify when the stream is
+    // dropped without an explicit `AsyncWriteExt::shutdown().await`.
+    #[cfg(unix)]
+    let inner_fd = stream.fd();
     Ok(TlsPskStream {
         inner: stream,
         keys,
@@ -511,6 +521,9 @@ pub async fn tls_psk_handshake<S: AsyncRead + AsyncWrite + Unpin + Send>(
         pending_record: Vec::new(),
         pending_record_total: 0,
         write_buf: Vec::new(),
+        sent_close_notify: false,
+        #[cfg(unix)]
+        inner_fd,
     })
 }
 
@@ -528,6 +541,15 @@ pub struct TlsPskStream<S> {
     pending_record_total: usize,
     /// Partial outbound TLS record waiting to be flushed
     write_buf: Vec<u8>,
+    sent_close_notify: bool,
+    /// Cached raw fd of the inner stream, captured at construction. Used by
+    /// `Drop` to emit a best-effort synchronous TLS close_notify alert when
+    /// the stream is dropped without an explicit
+    /// `AsyncWriteExt::shutdown().await`. Cached so `Drop` doesn't need to
+    /// carry a trait bound on `S` (Rust forbids `Drop` impls from adding
+    /// bounds the struct itself doesn't declare).
+    #[cfg(unix)]
+    inner_fd: Option<std::os::fd::RawFd>,
 }
 
 impl<S> std::fmt::Debug for TlsPskStream<S> {
@@ -715,6 +737,76 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> AsyncWrite for TlsPskStrea
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        let this = self.get_mut();
+
+        // 1. If we haven't sent the close_notify alert, encrypt and queue it now
+        if !this.sent_close_notify {
+            const CT_ALERT: u8 = 0x15;
+            let encrypted = encrypt_record(&this.keys, this.write_seq, CT_ALERT, &[0x01, 0x00]);
+            let record = make_record(CT_ALERT, &encrypted);
+            this.write_seq += 1;
+            this.write_buf.extend_from_slice(&record);
+            this.sent_close_notify = true;
+        }
+
+        // 2. Flush any pending outbound data (including the close_notify alert)
+        while !this.write_buf.is_empty() {
+            match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf) {
+                Poll::Ready(Ok(n)) => {
+                    this.write_buf.drain(..n);
+                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+
+        // 3. Perform shutdown on the underlying stream
+        Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+}
+
+// Best-effort synchronous TLS close_notify on drop.
+//
+// `poll_shutdown` above is the correct path when callers explicitly
+// `AsyncWriteExt::shutdown().await` the stream, but in some teardown paths
+// the stream is simply dropped without an explicit shutdown — notably when a
+// `jktcp::adapter::Adapter` task exits on `HandleMessage::Die` and drops its
+// `peer: Box<dyn ReadWrite>`. In that case Rust drops the TlsPskStream without
+// ever polling `poll_shutdown`, so the peer never sees a close_notify alert
+// and has to fall back to transport-level timeouts to reap any service it was
+// running over the tunnel.
+//
+// RFC 5246 §7.2.1 requires implementations to send close_notify before
+// closing the underlying connection so the peer can distinguish a clean
+// shutdown from a transport failure. We honour that here by using the raw fd
+// (exposed via `crate::ReadWrite::fd`) to write a single, pre-encrypted
+// close_notify record synchronously. Best-effort: a non-blocking socket may
+// EAGAIN under back-pressure; we accept losing the alert in that rare case
+// rather than blocking the drop.
+#[cfg(unix)]
+impl<S> Drop for TlsPskStream<S> {
+    fn drop(&mut self) {
+        if self.sent_close_notify {
+            return;
+        }
+        let Some(fd) = self.inner_fd else {
+            return;
+        };
+        const CT_ALERT: u8 = 0x15;
+        let encrypted = encrypt_record(&self.keys, self.write_seq, CT_ALERT, &[0x01, 0x00]);
+        let record = make_record(CT_ALERT, &encrypted);
+        unsafe {
+            // Best-effort: non-blocking socket may EAGAIN under back-pressure;
+            // we accept losing the alert in that rare case rather than blocking
+            // the drop.
+            let _ = libc::write(
+                fd,
+                record.as_ptr() as *const libc::c_void,
+                record.len(),
+            );
+        }
+        // Don't shutdown/close the fd here — the inner stream's own Drop
+        // will close it. We only want the close_notify to reach the peer
+        // before that happens.
     }
 }
